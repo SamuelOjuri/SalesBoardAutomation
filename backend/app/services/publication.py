@@ -55,7 +55,7 @@ class SalesPublicationClient(Protocol):
         board_id: int,
         item_id: str,
         column_values: Mapping[str, object],
-    ) -> None: ...
+    ) -> Mapping[str, Any] | None: ...
 
 
 class AccountRevalidator(Protocol):
@@ -102,7 +102,6 @@ def publish_sales_item(
     input_manifest: Sequence[Mapping[str, Any]] | None = None,
     postcode_label_id: int | None = None,
     account_item_id: str | None = None,
-    account_relation_populated: bool | None = None,
     accounts: AccountRevalidator | None = None,
     excluded_group_ids: Sequence[str] = (),
 ) -> PublicationResult:
@@ -116,53 +115,35 @@ def publish_sales_item(
     )
 
     account_is_eligible = False
-    # A matching-stage hint only chooses the query; fresh snapshots below
-    # always decide whether a relation can be written.
-    raw_account = None
-    account_loaded = False
-    if normalized_account_id is not None and account_relation_populated is False:
+    # An Account candidate always uses the combined read, so both fresh
+    # snapshots come from one request whatever the relation's current state.
+    if normalized_account_id is not None:
         if accounts is None:
             raise ValueError("accounts is required for an Account candidate")
         raw_item, raw_account = client.load_sales_item_and_account_for_publication(
             normalized_item_id, normalized_account_id
         )
-        before = _validate_current_snapshot(
-            raw_item,
-            normalized_item_id,
-            normalized_revision,
-            input_manifest=input_manifest,
-            excluded_group_ids=excluded_group_ids,
-        )
-        account_loaded = True
     else:
-        before = _load_current_snapshot(
-            client,
-            normalized_item_id,
-            normalized_revision,
-            input_manifest=input_manifest,
-            excluded_group_ids=excluded_group_ids,
-        )
+        raw_item = client.load_sales_item_for_publication(normalized_item_id)
+        raw_account = None
+    before = _validate_current_snapshot(
+        raw_item,
+        normalized_item_id,
+        normalized_revision,
+        input_manifest=input_manifest,
+        excluded_group_ids=excluded_group_ids,
+    )
 
     if normalized_account_id is not None and not before.linked_account_item_ids:
-        if accounts is None:
-            raise ValueError("accounts is required for an Account candidate")
-        if not account_loaded:
-            raw_item, raw_account = client.load_sales_item_and_account_for_publication(
-                normalized_item_id, normalized_account_id
-            )
-            before = _validate_current_snapshot(
-                raw_item, normalized_item_id, normalized_revision,
-                input_manifest=input_manifest, excluded_group_ids=excluded_group_ids,
-            )
-        if not before.linked_account_item_ids:
-            selected_account = accounts.validate_selected_account_snapshot(
-                normalized_account_id, raw_account
-            )
-            account_is_eligible = (
-                selected_account is not None
-                and selected_account.item_id == normalized_account_id
-                and selected_account.eligible
-            )
+        assert accounts is not None
+        selected_account = accounts.validate_selected_account_snapshot(
+            normalized_account_id, raw_account
+        )
+        account_is_eligible = (
+            selected_account is not None
+            and selected_account.item_id == normalized_account_id
+            and selected_account.eligible
+        )
 
     postcode = _decide_column(
         before.postcode_label_ids,
@@ -199,8 +180,9 @@ def publish_sales_item(
 
     publication_gate.require_publication_enabled()
     mutation_error: BaseException | None = None
+    changed_item: Mapping[str, Any] | None = None
     try:
-        client.change_sales_item_column_values(
+        changed_item = client.change_sales_item_column_values(
             BOARD_CONTRACT.sales_board_id,
             normalized_item_id,
             column_values,
@@ -216,29 +198,48 @@ def publish_sales_item(
             raise
         mutation_error = error
 
-    after = _load_current_snapshot(
-        client,
-        normalized_item_id,
-        normalized_revision,
-        input_manifest=input_manifest,
-        excluded_group_ids=excluded_group_ids,
-    )
-    postcode, postcode_confirmed = _reconcile_column(
-        postcode,
-        after.postcode_label_ids,
-        normalized_postcode_id,
-    )
-    account, account_confirmed = _reconcile_column(
-        account,
-        after.linked_account_item_ids,
-        normalized_account_id,
-    )
-    if not postcode_confirmed or not account_confirmed:
+    confirmed = None
+    if changed_item is not None:
+        try:
+            confirmed = _confirm_publication(
+                _validate_current_snapshot(
+                    changed_item,
+                    normalized_item_id,
+                    normalized_revision,
+                    input_manifest=input_manifest,
+                    excluded_group_ids=excluded_group_ids,
+                ),
+                postcode,
+                account,
+                normalized_postcode_id,
+                normalized_account_id,
+            )
+        except PublicationContractError:
+            # Only an authoritative post-read may decide a stale or unexpected
+            # response; the mutation response can only save that request.
+            confirmed = None
+    if confirmed is None:
+        after = _load_current_snapshot(
+            client,
+            normalized_item_id,
+            normalized_revision,
+            input_manifest=input_manifest,
+            excluded_group_ids=excluded_group_ids,
+        )
+        confirmed = _confirm_publication(
+            after,
+            postcode,
+            account,
+            normalized_postcode_id,
+            normalized_account_id,
+        )
+    if confirmed is None:
         if mutation_error is not None:
             raise mutation_error
         raise PublicationNotConfirmedError(
             "Monday mutation succeeded but the post-read did not confirm it"
         )
+    postcode, account = confirmed
 
     return PublicationResult(
         item_id=normalized_item_id,
@@ -378,6 +379,25 @@ def _decide_column(
             ineligible_outcome, intended_id, existing_ids
         )
     return None
+
+
+def _confirm_publication(
+    after: SalesPublicationSnapshot,
+    postcode: ColumnPublicationResult | None,
+    account: ColumnPublicationResult | None,
+    postcode_id: str | None,
+    account_id: str | None,
+) -> tuple[ColumnPublicationResult, ColumnPublicationResult] | None:
+    postcode, postcode_confirmed = _reconcile_column(
+        postcode, after.postcode_label_ids, postcode_id
+    )
+    account, account_confirmed = _reconcile_column(
+        account, after.linked_account_item_ids, account_id
+    )
+    if not postcode_confirmed or not account_confirmed:
+        return None
+    assert postcode is not None and account is not None
+    return postcode, account
 
 
 def _reconcile_column(

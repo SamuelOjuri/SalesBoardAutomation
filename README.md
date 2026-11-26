@@ -189,11 +189,14 @@ unlabelled legal links and websites in older quoted messages are ignored.
 `backend/app/services/accounts.py` loads every Accounts page through typed
 Monday column values, including the final page whose cursor is null. Only
 Duplicate label ID `1` excludes an item, while null and empty values remain
-eligible. Complete indexes are cached for five minutes. Workers share durable
+eligible. Complete indexes are cached for 15 minutes by default
+(`REFERENCE_INDEX_CACHE_TTL_SECONDS`, previously five minutes), so a newly
+created or edited Account or Contact can take up to that long to become
+matchable. Workers share durable
 PostgreSQL snapshots for both Accounts and Contacts. One worker refreshes all
 pages under a database row lock; other workers reuse its complete snapshot.
 Freshness is measured from that refresh using the database clock, so reads and
-worker restarts do not extend the five-minute window. A failed refresh rolls
+worker restarts do not extend the cache window. A failed refresh rolls
 back without publishing partial data or serving an expired snapshot. Snapshots
 are isolated by board, index format, API endpoint/version, and a hash of the
 ingestion credential. Contacts snapshots contain email hashes rather than raw
@@ -246,9 +249,10 @@ re-fetches the Sales item with the current Email File asset metadata and typed
 `DropdownValue.values` and `BoardRelationValue.linked_item_ids`. The service
 recomputes the immutable input revision, compares the full job asset manifest,
 and rejects inactive, moved, excluded, or changed items before any mutation.
-When there is an Account candidate, its live snapshot is fetched in the same
-GraphQL request as the Sales snapshot and passes the same board, item identity,
-active-state, and Duplicate checks as a standalone selected-Account read.
+When there is an Account candidate, its live snapshot is always fetched in the
+same GraphQL request as the Sales snapshot and passes the same board, item
+identity, active-state, and Duplicate checks as a standalone selected-Account
+read. It is used only when the fresh Sales relation is empty.
 
 Postcode and Accounts are evaluated independently. Empty columns with valid
 candidates are included in one selective `change_multiple_column_values`
@@ -261,8 +265,13 @@ be published in that case.
 `MondayClient.change_sales_item_column_values` permits only
 `dropdown_mm60y5x8` and `board_relation_mm64107r`, validates their complete
 value shapes, and performs one HTTP attempt. The publication service enforces
-the startup schema gate immediately before that attempt and post-reads the
-Sales item after both successful and network-ambiguous mutations. An ambiguous
+the startup schema gate immediately before that attempt. The mutation returns
+the same typed Sales snapshot as a publication read, so a successful write is
+confirmed from its own response without another request. If that response
+does not show both intended values or has an unexpected shape, including an
+apparent input change, the service post-reads the Sales item; only that
+authoritative read can confirm the write or declare the input stale.
+Network-ambiguous mutations always use the post-read. An ambiguous
 result is accepted only when the authoritative post-read confirms it;
 otherwise the transient error is raised for a later worker retry.
 
@@ -327,14 +336,17 @@ bounded jitter. A retry after an ambiguous publication remains safe because
 Phase 6 post-reads Monday and complete-value writes are idempotent.
 
 Extraction fetches the Sales input and live Postcode dropdown settings in one
-GraphQL request. For publishing jobs, the validating checkpoint defers its live
+GraphQL request. Matching makes no Sales item read: it uses the extraction
+checkpoint and the shared reference indexes, while the final validation or
+publication read still checks the live input before completion or any write.
+For publishing jobs, the validating checkpoint defers its live
 input check to publication's authoritative pre-write read; shadow jobs retain
 their final input read before completion. No live snapshots are persisted or
 reused across stage boundaries, retries, or resumed work. The successful path
-that fills both columns uses six GraphQL requests including webhook intake,
+that fills both columns uses four GraphQL requests including webhook intake,
 excluding reference-index refreshes, startup checks, and retries (previously
-nine). This request count is covered by a mocked HTTP-boundary pipeline test;
-it does not estimate account-wide quota savings.
+six, and nine before that). This request count is covered by a mocked
+HTTP-boundary pipeline test; it does not estimate account-wide quota savings.
 
 When another event or reconciliation queues unchanged Email input, the worker
 reuses extraction evidence from the latest completed job for that same Sales
@@ -342,12 +354,13 @@ item, input manifest/revision, and pipeline version. Reuse also requires matchin
 runtime internal-domain, internal-company, and sender-alias rules. Legacy or
 malformed checkpoints fall back to full extraction. The reused checkpoint contains
 only postcode evidence metadata and requester identity; old Account matches and
-publication decisions are discarded. The postcode area is mapped against live
-dropdown settings again, and matching, input eligibility checks, and fill-only
-publication run normally. Accounts and Contacts retain their existing five-minute
-cache policy, so unresolved results and shadow completions can be reevaluated
-without downloading and parsing the same email or calling Gemini again. A reuse
-saves the extraction-stage Monday item read; live schema checks remain in place.
+publication decisions are discarded. The reuse path rechecks the authoritative
+input and maps the postcode area against live dropdown settings in one combined
+read without download URLs; matching and fill-only publication then run
+normally. Accounts and Contacts retain the shared reference-cache policy, so
+unresolved results and shadow completions can be reevaluated without
+downloading and parsing the same email or calling Gemini again. A reuse costs
+the same single Monday read as full extraction.
 The result records `reusedExtractionJobId`, and the extraction stage audit records
 `reused`.
 
@@ -360,8 +373,9 @@ Processing modes are enforced by the worker:
 
 Group exclusion is enforced independently of processing mode. The web process
 does not enqueue an authoritative item whose current group ID is listed in
-`PROCESSING_EXCLUDED_GROUP_IDS`. The worker rechecks the group before each
-remaining stage and cancels a queued job as ineligible if the item has moved
+`PROCESSING_EXCLUDED_GROUP_IDS`. The worker rechecks the group at extraction
+and in the final validation or publication read, and cancels a queued job as
+ineligible if the item has moved
 into an excluded group. Publication performs the same authoritative check
 immediately before any write. Excluded-group classification requires only the
 authoritative item, board, group, and state; omitted Email File or publication
@@ -425,7 +439,9 @@ request. Forced requests are recorded in the intake audit.
 Worker timing can be tuned with `WORKER_POLL_INTERVAL_SECONDS`,
 `WORKER_HEARTBEAT_INTERVAL_SECONDS`, `WORKER_LEASE_TIMEOUT_SECONDS`,
 `WORKER_RETRY_BASE_SECONDS`, and `WORKER_RETRY_MAX_SECONDS`. The heartbeat
-interval must remain shorter than the lease timeout.
+interval must remain shorter than the lease timeout. Monday read volume can be
+tuned with `WEBHOOK_INTAKE_SETTLE_SECONDS` and
+`REFERENCE_INDEX_CACHE_TTL_SECONDS`.
 
 The worker also uses the retry base and maximum for transient database connection
 failures during its processing loop. Each retry starts a new polling iteration
@@ -500,7 +516,11 @@ The migration requeues legacy failed webhook intake that previously depended
 on Monday redelivery.
 
 Each intake transaction coalesces pending events for one item before a single
-metadata read, queues work and records each event's audit atomically. PostgreSQL
+metadata read, queues work and records each event's audit atomically. Monday
+sends each Email File change as events a few seconds apart, so an item is read
+only after its oldest pending event is `WEBHOOK_INTAKE_SETTLE_SECONDS` old
+(default 10, measured on the database clock); that read covers every event
+already received for the item. Set it to `0` to read immediately. PostgreSQL
 row and item advisory locks prevent concurrent snapshot fetches for that item.
 Notifications arriving during a fetch remain pending. A crash rolls back the
 transaction so another worker can recover it. Retryable failures use worker
@@ -520,9 +540,10 @@ Counters require the migration; HTTP metrics also emit payload-free
 Only extraction requests download URLs. Later reads use typed `FileValue`
 metadata scoped to Email File, retaining asset ID, filename, size, creation time
 and membership checks. Required fields were verified by schema introspection
-against API version `2026-07`. Matching supplies a relation-state hint to preserve
-the combined Sales/Account read for empty relations; fresh publication snapshots
-decide the outcome and a cleared relation triggers fresh combined validation.
+against API version `2026-07`. Publication no longer needs a relation-state
+hint from matching: an Account candidate always uses the combined
+Sales/Account read, and the fresh Sales relation decides whether the Account
+snapshot is validated.
 
 The PostgreSQL intake concurrency and crash-recovery tests use the same
 disposable `REFERENCE_CACHE_TEST_DATABASE_URL` setting:

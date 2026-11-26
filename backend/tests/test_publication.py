@@ -185,7 +185,6 @@ def test_publishes_only_empty_columns_and_confirms_with_post_read() -> None:
         postcode_label_id=115,
         account_item_id="1953164969",
         accounts=accounts,
-        account_relation_populated=False,
     )
 
     assert result.mutation_attempted is True
@@ -230,38 +229,17 @@ def test_existing_values_are_reported_and_never_overwritten() -> None:
     assert client.mutations == []
 
 
-def test_populated_relation_skips_account_read_and_validation():
-    class PreserveClient(FakePublicationClient):
-        def load_sales_item_and_account_for_publication(self, *args):
-            raise AssertionError("unnecessary Account read")
-
-    client = PreserveClient([_sales_item(postcode_ids=(115,), account_ids=("99",))])
+def test_populated_relation_skips_account_validation():
+    client = FakePublicationClient([_sales_item(postcode_ids=(115,), account_ids=("99",))])
     accounts = FakeAccounts(None)
     result = publish_sales_item(
         client=client, publication_gate=_enabled_gate(), item_id="42",
         input_revision=INPUT_REVISION, postcode_label_id=115,
         account_item_id="1953164969", accounts=accounts,
-        account_relation_populated=True,
     )
     assert result.accounts.outcome == "preserved_existing"
     assert accounts.calls == []
     assert client.reads == ["42"]
-
-
-def test_relation_cleared_after_matching_requires_fresh_combined_validation():
-    client = FakePublicationClient([
-        _sales_item(), _sales_item(),
-        _sales_item(account_ids=("1953164969",)),
-    ])
-    accounts = FakeAccounts(_account())
-    result = publish_sales_item(
-        client=client, publication_gate=_enabled_gate(), item_id="42",
-        input_revision=INPUT_REVISION, account_item_id="1953164969", accounts=accounts,
-        account_relation_populated=True,
-    )
-    assert result.accounts.outcome == "published"
-    assert accounts.calls == ["1953164969"]
-    assert len(client.reads) == 3
 
 
 def test_relation_filled_after_matching_skips_candidate_validation():
@@ -270,7 +248,6 @@ def test_relation_filled_after_matching_skips_candidate_validation():
     result = publish_sales_item(
         client=client, publication_gate=_enabled_gate(), item_id="42",
         input_revision=INPUT_REVISION, account_item_id="1953164969", accounts=accounts,
-        account_relation_populated=False,
     )
     assert result.accounts.outcome == "preserved_existing"
     assert accounts.calls == []
@@ -306,7 +283,6 @@ def test_ineligible_account_does_not_block_postcode_publication() -> None:
         postcode_label_id=115,
         account_item_id="1953164969",
         accounts=FakeAccounts(None),
-        account_relation_populated=False,
     )
 
     assert result.postcode.outcome == "published"
@@ -453,6 +429,67 @@ def test_unconfirmed_ambiguous_mutation_is_raised_only_after_post_read() -> None
             postcode_label_id=115,
         )
 
+    assert client.reads == ["42", "42"]
+    assert len(client.mutations) == 1
+
+
+class RespondingPublicationClient(FakePublicationClient):
+    def __init__(
+        self, snapshots: list[Mapping[str, Any]], response: Mapping[str, Any]
+    ) -> None:
+        super().__init__(snapshots)
+        self.response = response
+
+    def change_sales_item_column_values(
+        self,
+        board_id: int,
+        item_id: str,
+        column_values: Mapping[str, object],
+    ) -> Mapping[str, Any]:
+        super().change_sales_item_column_values(board_id, item_id, column_values)
+        return self.response
+
+
+def test_mutation_response_confirms_write_without_post_read() -> None:
+    client = RespondingPublicationClient(
+        [_sales_item()], _sales_item(postcode_ids=(115,))
+    )
+
+    result = publish_sales_item(
+        client=client,
+        publication_gate=_enabled_gate(),
+        item_id="42",
+        input_revision=INPUT_REVISION,
+        postcode_label_id=115,
+    )
+
+    assert result.postcode.outcome == "published"
+    assert result.mutation_was_ambiguous is False
+    assert client.reads == ["42"]
+
+
+@pytest.mark.parametrize("response", [
+    _sales_item(),  # The response does not show the write.
+    {"id": "42"},  # Unexpected response shape.
+    # Only an authoritative read may decide that the input changed.
+    _sales_item(postcode_ids=(115,), asset=EmailAssetIdentity(
+        asset_id="11", filename="new.eml", size_bytes=21, created_at=ASSET.created_at,
+    )),
+])
+def test_unconfirmed_mutation_response_falls_back_to_post_read(response) -> None:
+    client = RespondingPublicationClient(
+        [_sales_item(), _sales_item(postcode_ids=(115,))], response
+    )
+
+    result = publish_sales_item(
+        client=client,
+        publication_gate=_enabled_gate(),
+        item_id="42",
+        input_revision=INPUT_REVISION,
+        postcode_label_id=115,
+    )
+
+    assert result.postcode.outcome == "published"
     assert client.reads == ["42", "42"]
     assert len(client.mutations) == 1
 

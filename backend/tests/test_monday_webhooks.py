@@ -43,6 +43,8 @@ def runtime_settings(**updates: object) -> Settings:
         "processing_pipeline_version": build_processing_pipeline_version(
             "gemini-test-model"
         ),
+        # Intake tests use fixed clocks; the settle window has its own test.
+        "webhook_intake_settle_seconds": 0,
     }
     values.update(updates)
     return Settings(_env_file=None, **values)

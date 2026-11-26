@@ -244,6 +244,10 @@ class Settings(BaseSettings):
     worker_lease_timeout_seconds: float = Field(default=300.0, gt=0, le=3600)
     worker_retry_base_seconds: float = Field(default=30.0, gt=0, le=3600)
     worker_retry_max_seconds: float = Field(default=900.0, gt=0, le=86400)
+    # Monday delivers each Email File change as events a few seconds apart.
+    # Waiting briefly lets one authoritative read cover the whole burst.
+    webhook_intake_settle_seconds: float = Field(default=10.0, ge=0, le=300)
+    reference_index_cache_ttl_seconds: float = Field(default=900.0, ge=0, le=86400)
     internal_email_domains: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["taperedplus.co.uk"]
     )

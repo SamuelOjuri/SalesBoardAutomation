@@ -132,6 +132,12 @@ _SALES_PUBLICATION_COLUMN_IDS = frozenset(
     }
 )
 
+_SALES_PUBLICATION_READ_COLUMN_IDS = (
+    BOARD_CONTRACT.email_file_column_id,
+    BOARD_CONTRACT.postcode_column_id,
+    BOARD_CONTRACT.accounts_relation_column_id,
+)
+
 
 class MondayClient:
     def __init__(
@@ -230,18 +236,30 @@ class MondayClient:
         return _sales_item(payload.get("items"))
 
     def load_sales_item_for_extraction(
-        self, item_id: str
+        self, item_id: str, *, include_download_urls: bool = True
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-        """Fetch the extraction input and live dropdown settings in one read."""
+        """Fetch the Sales input and live dropdown settings in one read.
+
+        Reused extraction evidence needs only the immutable asset identity, so
+        it omits download URLs from the same combined read.
+        """
+        operation = (
+            "SalesItemExtraction" if include_download_urls else "SalesItemReuseValidation"
+        )
+        item_fields = (
+            _SALES_EXTRACTION_ITEM_FIELDS
+            if include_download_urls
+            else _SALES_INTAKE_ITEM_FIELDS
+        )
         query = f"""
-            query SalesItemExtraction(
+            query {operation}(
                 $item_ids: [ID!]!,
                 $column_ids: [String!]!,
                 $board_ids: [ID!]!,
                 $postcode_column_ids: [String!]!
             ) {{
                 items(ids: $item_ids) {{
-                    {_SALES_EXTRACTION_ITEM_FIELDS}
+                    {item_fields}
                 }}
                 boards(ids: $board_ids) {{
                     id
@@ -273,17 +291,11 @@ class MondayClient:
             raise MondayAPIError("Monday returned the wrong Sales board")
         return item, _postcode_dropdown_column(board)
 
-    def load_sales_item_for_matching(self, item_id: str) -> Mapping[str, Any]:
-        return self._load_sales_output_snapshot(item_id, operation="SalesItemMatching")
-
     def load_sales_item_for_publication(
         self, item_id: str
     ) -> Mapping[str, Any]:
-        return self._load_sales_output_snapshot(item_id, operation="SalesItemPublication")
-
-    def _load_sales_output_snapshot(self, item_id: str, *, operation: str) -> Mapping[str, Any]:
         query = f"""
-            query {operation}(
+            query SalesItemPublication(
                 $item_ids: [ID!]!,
                 $column_ids: [String!]!
             ) {{
@@ -296,11 +308,7 @@ class MondayClient:
             query,
             {
                 "item_ids": [str(item_id)],
-                "column_ids": [
-                    BOARD_CONTRACT.email_file_column_id,
-                    BOARD_CONTRACT.postcode_column_id,
-                    BOARD_CONTRACT.accounts_relation_column_id,
-                ],
+                "column_ids": list(_SALES_PUBLICATION_READ_COLUMN_IDS),
             },
         )
         return _sales_item(payload.get("items"))
@@ -331,11 +339,7 @@ class MondayClient:
             query,
             {
                 "item_ids": [str(item_id)],
-                "column_ids": [
-                    BOARD_CONTRACT.email_file_column_id,
-                    BOARD_CONTRACT.postcode_column_id,
-                    BOARD_CONTRACT.accounts_relation_column_id,
-                ],
+                "column_ids": list(_SALES_PUBLICATION_READ_COLUMN_IDS),
                 "account_item_ids": [str(account_item_id)],
                 "account_column_ids": [
                     BOARD_CONTRACT.account_email_domain_column_id,
@@ -353,7 +357,12 @@ class MondayClient:
         board_id: int,
         item_id: str,
         column_values: Mapping[str, object],
-    ) -> None:
+    ) -> Mapping[str, Any]:
+        """Write allow-listed values and return the changed item's snapshot.
+
+        The response carries the same fields as a publication read so callers
+        can confirm the write without another request.
+        """
         if board_id != BOARD_CONTRACT.sales_board_id:
             raise ValueError("writes are restricted to the configured Sales board")
         if not column_values:
@@ -362,20 +371,21 @@ class MondayClient:
             raise ValueError("column_values contains a non-allow-listed column")
         self._validate_publication_values(column_values)
 
-        query = """
+        query = f"""
             mutation ChangeSalesItemColumns(
                 $board_id: ID!,
                 $item_id: ID!,
-                $column_values: JSON!
-            ) {
+                $column_values: JSON!,
+                $column_ids: [String!]!
+            ) {{
                 change_multiple_column_values(
                     board_id: $board_id,
                     item_id: $item_id,
                     column_values: $column_values
-                ) {
-                    id
-                }
-            }
+                ) {{
+                    {_SALES_PUBLICATION_ITEM_FIELDS}
+                }}
+            }}
         """
         payload = self._post_once(
             query,
@@ -387,6 +397,7 @@ class MondayClient:
                     separators=(",", ":"),
                     sort_keys=True,
                 ),
+                "column_ids": list(_SALES_PUBLICATION_READ_COLUMN_IDS),
             },
         )
         changed_item = payload.get("change_multiple_column_values")
@@ -394,6 +405,7 @@ class MondayClient:
             changed_item.get("id", "")
         ) != str(item_id):
             raise MondayAPIError("Monday returned a malformed changed Sales item")
+        return changed_item
 
     @staticmethod
     def _validate_publication_values(

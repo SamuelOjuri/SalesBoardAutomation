@@ -53,7 +53,6 @@ from app.services.publication import (
     SalesPublicationClient,
     StalePublicationError,
     publish_sales_item,
-    parse_sales_publication_snapshot,
 )
 from app.services.requester_identity import (
     RequesterIdentity,
@@ -74,17 +73,11 @@ class PipelineExecutionDisabled(RuntimeError):
 
 
 class PipelineMondayClient(AssetDownloader, SalesPublicationClient, Protocol):
-    def load_sales_item_for_matching(self, item_id: str) -> Mapping[str, Any]: ...
-
     def load_sales_item_intake(self, item_id: str) -> Mapping[str, Any]: ...
 
     def load_sales_item_for_extraction(
-        self, item_id: str
+        self, item_id: str, *, include_download_urls: bool = True
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]: ...
-
-    def load_postcode_dropdown_column(
-        self, board_id: int
-    ) -> Mapping[str, Any]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,13 +219,36 @@ def _run_extraction_stage(
         job,
         extraction_context=extraction_context,
     )
+    # One read checks the authoritative input and fetches live dropdown
+    # settings. Reused evidence needs no download URLs.
+    raw_item, postcode_column = dependencies.monday.load_sales_item_for_extraction(
+        job.item_id, include_download_urls=reusable is None
+    )
+    snapshot = parse_sales_item_snapshot(
+        raw_item,
+        contract=BOARD_CONTRACT,
+        require_download_urls=reusable is None,
+        excluded_group_ids=dependencies.excluded_group_ids,
+    )
+    if not _snapshot_matches_job(
+        snapshot,
+        job,
+        dependencies.excluded_group_ids,
+    ):
+        _replace_with_snapshot(
+            session_factory,
+            job_id,
+            worker_id=worker_id,
+            snapshot=snapshot,
+            excluded_group_ids=dependencies.excluded_group_ids,
+            now=now,
+        )
+        return False
+
     if reusable is not None:
         source_job_id, postcode_payload, requester = reusable
         # Cache only extraction evidence. Dropdown settings are live reference
         # data, and an area that was previously unmapped may now be available.
-        postcode_column = dependencies.monday.load_postcode_dropdown_column(
-            BOARD_CONTRACT.sales_board_id
-        )
         resolution = resolve_postcode_label(
             postcode_payload["area"], postcode_column
         )
@@ -242,31 +258,7 @@ def _run_extraction_stage(
             if postcode_payload["area"] is None
             else "resolved" if resolution else "unmapped"
         )
-        # Matching re-fetches the authoritative input before using this result.
     else:
-        raw_item, postcode_column = dependencies.monday.load_sales_item_for_extraction(
-            job.item_id
-        )
-        snapshot = parse_sales_item_snapshot(
-            raw_item,
-            contract=BOARD_CONTRACT,
-            excluded_group_ids=dependencies.excluded_group_ids,
-        )
-        if not _snapshot_matches_job(
-            snapshot,
-            job,
-            dependencies.excluded_group_ids,
-        ):
-            _replace_with_snapshot(
-                session_factory,
-                job_id,
-                worker_id=worker_id,
-                snapshot=snapshot,
-                excluded_group_ids=dependencies.excluded_group_ids,
-                now=now,
-            )
-            return False
-
         with download_email_assets(dependencies.monday, snapshot.email_assets) as assets:
             requester = _extract_requester(
                 assets,
@@ -461,27 +453,9 @@ def _run_matching_stage(
     now: datetime,
 ) -> bool:
     job = _read_owned_job(session_factory, job_id, worker_id=worker_id)
-    raw_item = dependencies.monday.load_sales_item_for_matching(job.item_id)
-    snapshot = parse_sales_item_snapshot(
-        raw_item,
-        contract=BOARD_CONTRACT,
-        require_download_urls=False,
-        excluded_group_ids=dependencies.excluded_group_ids,
-    )
-    if not _snapshot_matches_job(
-        snapshot,
-        job,
-        dependencies.excluded_group_ids,
-    ):
-        _replace_with_snapshot(
-            session_factory,
-            job_id,
-            worker_id=worker_id,
-            snapshot=snapshot,
-            excluded_group_ids=dependencies.excluded_group_ids,
-            now=now,
-        )
-        return False
+    # Matching is computed from the checkpoint and reference indexes only.
+    # Extraction has just checked the input, and validation/publication read
+    # fresh snapshots before completing or writing.
     result = _current_result(job, ProcessingJobStage.EXTRACTING.value)
     requester = _requester_from_payload(result.get("requester"))
     accounts_index = (
@@ -528,9 +502,6 @@ def _run_matching_stage(
         )
         account_payload = _account_payload(account_match)
         checkpoint["account"] = account_payload
-        checkpoint["accountRelationPopulated"] = bool(
-            parse_sales_publication_snapshot(raw_item).linked_account_item_ids
-        )
         checkpoint["completedStage"] = ProcessingJobStage.MATCHING_ACCOUNT.value
         current.result_json = checkpoint
         current.stage = ProcessingJobStage.VALIDATING.value
@@ -640,7 +611,6 @@ def _run_publication_stage(
             str(account_item_id) if account_item_id is not None else None
         ),
         accounts=dependencies.accounts,
-        account_relation_populated=result.get("accountRelationPopulated"),
         excluded_group_ids=dependencies.excluded_group_ids,
     )
 

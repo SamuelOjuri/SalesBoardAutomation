@@ -2,6 +2,8 @@
 
 The transaction owns both the item advisory lock and the selected event rows.
 A crash rolls back queue changes and leaves every event eligible for recovery.
+An item is read only after its oldest pending event has settled, so the
+events Monday sends seconds apart for one change share a single read.
 Notifications accepted during the read are deliberately left for the next pass.
 """
 
@@ -9,7 +11,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from sqlalchemy import and_, func, or_, select
@@ -44,18 +46,29 @@ def _due(now: datetime):
     )
 
 
+def _database_now(session: Session) -> datetime:
+    # received_at is assigned by the database, so settle against its clock.
+    if session.get_bind().dialect.name == "postgresql":
+        return session.scalar(select(func.clock_timestamp()))
+    return datetime.now(timezone.utc)
+
+
 def process_next_webhook_intake(
     session_factory: sessionmaker[Session], client: IntakeReader, *, settings: Settings,
     now: datetime | None = None,
 ) -> bool:
     processed_at = now or utc_now()
     with session_factory.begin() as session:
+        settled_before = _database_now(session) - timedelta(
+            seconds=settings.webhook_intake_settle_seconds
+        )
         candidate = session.scalars(
             select(WebhookEvent)
             .where(_due(processed_at), WebhookEvent.authenticated.is_(True),
                    WebhookEvent.board_id == str(settings.sales_board_id),
                    WebhookEvent.column_id == settings.board_contract.email_file_column_id,
-                   WebhookEvent.item_id.is_not(None))
+                   WebhookEvent.item_id.is_not(None),
+                   WebhookEvent.received_at <= settled_before)
             .order_by(WebhookEvent.received_at, WebhookEvent.id)
             .limit(1).with_for_update(skip_locked=True)
         ).first()

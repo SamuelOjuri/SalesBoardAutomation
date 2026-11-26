@@ -108,14 +108,6 @@ class FakeMonday:
         self.intake_read_count += 1
         return self.item
 
-    def load_sales_item_for_matching(self, item_id: str) -> Mapping[str, Any]:
-        item = copy.deepcopy(self.load_sales_item_intake(item_id))
-        item["column_values"] += [
-            {"id": BOARD_CONTRACT.postcode_column_id, "type": "dropdown", "values": []},
-            {"id": BOARD_CONTRACT.accounts_relation_column_id, "type": "board_relation", "linked_item_ids": []},
-        ]
-        return item
-
     def load_postcode_dropdown_column(self, board_id: int) -> Mapping[str, Any]:
         assert board_id == BOARD_CONTRACT.sales_board_id
         self.schema_read_count += 1
@@ -128,8 +120,9 @@ class FakeMonday:
         }
 
     def load_sales_item_for_extraction(
-        self, item_id: str
+        self, item_id: str, *, include_download_urls: bool = True
     ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+        del include_download_urls
         return (
             self.load_sales_item_intake(item_id),
             self.load_postcode_dropdown_column(BOARD_CONTRACT.sales_board_id),
@@ -606,7 +599,7 @@ def test_revalidation_does_not_require_download_url_after_extraction(
         assert completed is not None
         assert completed.status == ProcessingJobStatus.COMPLETED.value
     assert outcome == "shadow_completed"
-    assert monday.intake_reads == 3
+    assert monday.intake_reads == 2
     assert monday.download_count == 1
 
 
@@ -909,10 +902,6 @@ def test_processing_mode_policy(
 
 
 class PublishingMonday(FakeMonday):
-    def load_sales_item_for_matching(self, item_id: str) -> Mapping[str, Any]:
-        self.load_sales_item_intake(item_id)
-        return self.load_sales_item_for_publication(item_id)
-
     def __init__(self, item: Mapping[str, Any], content: bytes) -> None:
         super().__init__(item, content)
         self.postcode_ids: list[str] = []
@@ -953,7 +942,7 @@ class PublishingMonday(FakeMonday):
 
     def change_sales_item_column_values(
         self, board_id: int, item_id: str, column_values: Mapping[str, object]
-    ) -> None:
+    ) -> Mapping[str, Any]:
         super().change_sales_item_column_values(board_id, item_id, column_values)
         if BOARD_CONTRACT.postcode_column_id in column_values:
             self.postcode_ids = [
@@ -965,6 +954,7 @@ class PublishingMonday(FakeMonday):
                 str(value)
                 for value in column_values[BOARD_CONTRACT.accounts_relation_column_id]["item_ids"]
             ]
+        return self.load_sales_item_for_publication(item_id)
 
 
 class EligibleAccountsClient(FlakyAccountsClient):
@@ -1010,6 +1000,7 @@ class PipelineHttpSession:
         self.live = live
         self.account = EligibleAccountsClient().load_account_item("99")
         self.mutation_error: BaseException | None = None
+        self.unconfirmed_mutation_response = False
         self.post_read_error: BaseException | None = None
         self.before_publication = None
 
@@ -1023,9 +1014,7 @@ class PipelineHttpSession:
                                 "items_page": {"cursor": None, "items": [self.account]}}]}
         elif operation == "SalesItemIntake":
             data = {"items": [self.live.load_sales_item_intake("42")]}
-        elif operation == "SalesItemMatching":
-            data = {"items": [self.live.load_sales_item_for_matching("42")]}
-        elif operation == "SalesItemExtraction":
+        elif operation in {"SalesItemExtraction", "SalesItemReuseValidation"}:
             item, column = self.live.load_sales_item_for_extraction("42")
             data = {"items": [item], "boards": [{
                 "id": str(BOARD_CONTRACT.sales_board_id), "columns": [column],
@@ -1038,13 +1027,15 @@ class PipelineHttpSession:
                 "account_items": [self.account] if self.account is not None else [],
             }
         elif operation == "ChangeSalesItemColumns":
-            self.live.change_sales_item_column_values(
+            changed = self.live.change_sales_item_column_values(
                 BOARD_CONTRACT.sales_board_id, "42",
                 json.loads(request["variables"]["column_values"]),
             )
             if self.mutation_error is not None:
                 raise self.mutation_error
-            data = {"change_multiple_column_values": {"id": "42"}}
+            if self.unconfirmed_mutation_response:
+                changed = {"id": "42"}
+            data = {"change_multiple_column_values": changed}
         elif operation == "SalesItemPublication":
             if self.post_read_error is not None:
                 raise self.post_read_error
@@ -1092,7 +1083,7 @@ def http_pipeline(database, monkeypatch):
     return job, deps, transport, model
 
 
-def test_successful_publication_uses_six_graphql_requests_including_intake(
+def test_successful_publication_uses_four_graphql_requests_including_intake(
     database, http_pipeline,
 ) -> None:
     job, deps, transport, model = http_pipeline
@@ -1102,10 +1093,8 @@ def test_successful_publication_uses_six_graphql_requests_including_intake(
     assert transport.calls == [
         "SalesItemIntake",  # Webhook intake.
         "SalesItemExtraction",  # Sales snapshot and live dropdown schema.
-        "SalesItemMatching",  # Matching input and output-state check.
         "SalesItemAndAccountPublication",  # Final validation of both snapshots.
-        "ChangeSalesItemColumns",
-        "SalesItemPublication",  # Authoritative post-write confirmation.
+        "ChangeSalesItemColumns",  # Its response confirms the write.
     ]
     assert transport.live.postcode_ids == ["115"]
     assert transport.live.account_ids == ["99"]
@@ -1191,7 +1180,7 @@ def test_resumed_validation_and_publication_fetch_fresh_snapshots(
     elif change == "duplicate_account":
         assert outcome == "completed"
         assert transport.live.mutations == [{BOARD_CONTRACT.postcode_column_id: {"ids": [115]}}]
-        assert transport.calls[-1] == "SalesItemPublication"
+        assert transport.calls == ["SalesItemAndAccountPublication", "ChangeSalesItemColumns"]
     else:
         assert outcome == "superseded"
         assert transport.live.mutations == []
@@ -1215,6 +1204,7 @@ def test_failed_confirmation_resumes_with_fresh_batch_and_preserves_human_values
     database, http_pipeline,
 ) -> None:
     job, deps, transport, model = http_pipeline
+    transport.unconfirmed_mutation_response = True
     transport.post_read_error = requests.Timeout("confirmation unavailable")
     with pytest.raises(requests.Timeout):
         run_pipeline_job(
@@ -1301,7 +1291,7 @@ def test_repeated_completed_enquiry_reuses_extraction_and_preserves_human_edits(
     assert len(monday.mutations) == 1
     assert model.extraction_count == 1
     assert monday.download_count == 1
-    assert monday.intake_read_count == 3  # Extraction is reused; validation is at publication.
+    assert monday.intake_read_count == 2  # One combined input/schema read per job.
     assert monday.schema_read_count == 2  # Both mappings use live settings.
     assert accounts.page_calls == 2
     with database() as session:

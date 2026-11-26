@@ -295,17 +295,28 @@ def test_sales_mutation_is_selective_and_not_blindly_retried() -> None:
         BOARD_CONTRACT.accounts_relation_column_id: {"item_ids": [1953164969]},
     }
 
-    client.change_sales_item_column_values(
+    changed = client.change_sales_item_column_values(
         BOARD_CONTRACT.sales_board_id,
         "42",
         values,
     )
 
+    assert changed == {"id": "42"}
     assert len(fake_session.calls) == 1
     variables = fake_session.calls[0]["json"]["variables"]
     assert variables["board_id"] == str(BOARD_CONTRACT.sales_board_id)
     assert variables["item_id"] == "42"
     assert json.loads(variables["column_values"]) == values
+    # The response doubles as the post-write confirmation snapshot.
+    assert variables["column_ids"] == [
+        BOARD_CONTRACT.email_file_column_id,
+        BOARD_CONTRACT.postcode_column_id,
+        BOARD_CONTRACT.accounts_relation_column_id,
+    ]
+    query = fake_session.calls[0]["json"]["query"]
+    assert "group { id title }" in query
+    assert "linked_item_ids" in query
+    assert "public_url" not in query
 
 
 def test_extraction_fetches_input_and_live_dropdown_in_one_request() -> None:
@@ -342,6 +353,14 @@ def test_extraction_fetches_input_and_live_dropdown_in_one_request() -> None:
     column["settings"]["labels"] = []
     assert client.load_sales_item_for_extraction("42")[1]["settings"]["labels"] == []
     assert len(session.calls) == 2
+    # Reused extraction evidence rechecks the same input without download URLs.
+    assert client.load_sales_item_for_extraction(
+        "42", include_download_urls=False
+    ) == (item, column)
+    reuse_request = session.calls[2]["json"]
+    assert "public_url" not in reuse_request["query"]
+    assert "columns(ids: $postcode_column_ids)" in reuse_request["query"]
+    assert reuse_request["variables"] == request["variables"]
 
 
 @pytest.mark.parametrize("invalid_board", [

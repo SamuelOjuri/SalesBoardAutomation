@@ -42,6 +42,28 @@ def test_burst_retains_every_payload_and_uses_one_snapshot(webhook_application):
     assert not process_next_webhook_intake(factory, client, settings=runtime_settings(), now=NOW)
 
 
+def test_paired_change_events_settle_into_one_snapshot(webhook_application):
+    application, engine, client = webhook_application
+    accept(application, 2)
+    factory = create_session_factory(engine)
+    settings = runtime_settings(webhook_intake_settle_seconds=10)
+
+    assert not process_next_webhook_intake(factory, client, settings=settings, now=NOW)
+    assert client.requested_item_ids == []
+    # Monday's second event for one change arrives a few seconds after the first.
+    received = datetime.now(timezone.utc)
+    with factory.begin() as session:
+        first, second = session.query(WebhookEvent).all()
+        first.received_at = received - timedelta(seconds=12)
+        second.received_at = received - timedelta(seconds=9)
+
+    assert process_next_webhook_intake(factory, client, settings=settings, now=NOW)
+    assert client.requested_item_ids == ["42"]
+    with factory() as session:
+        assert all(event.status == "processed" for event in session.query(WebhookEvent))
+        assert session.query(ProcessingJob).count() == 1
+
+
 @pytest.mark.parametrize("failure,attempts,retry_seconds", [
     (MondayRateLimitError("limited", code="DAILY_LIMIT_EXCEEDED", retry_at=NOW + timedelta(hours=8)), 0, 28800),
     (MondayTransientError("temporary", retry_at=NOW + timedelta(minutes=30)), 1, 1800),

@@ -140,11 +140,13 @@ def create_worker_runtime(
     accounts = AccountsIndexService(
         client=monday_client,
         board_id=runtime_settings.accounts_board_id,
+        cache_ttl_seconds=runtime_settings.reference_index_cache_ttl_seconds,
         shared_cache=reference_cache,
     )
     contacts = ContactsIndexService(
         client=monday_client,
         board_id=runtime_settings.contacts_board_id,
+        cache_ttl_seconds=runtime_settings.reference_index_cache_ttl_seconds,
         shared_cache=reference_cache,
     )
     dependencies = PipelineDependencies(
